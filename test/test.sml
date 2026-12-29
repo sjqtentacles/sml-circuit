@@ -148,6 +148,15 @@ struct
             SOME (0, _) => true
           | _ => false)
 
+      (* Seeds whose jittered delay is exactly halfway between two ints
+         (539702660.5, 1673995638.5, 1949678677.5): ties go to even. *)
+      val big = { maxAttempts = 1, baseDelayMs = 2147483647
+                , maxDelayMs = 2147483647, jitterFactor = 1.0 }
+      fun tie seed = #1 (Circuit.Retry.nextDelay (big, 1, seed))
+      val () = checkInt "tie rounds down to even" (539702660, tie 0w5636362)
+      val () = checkInt "tie rounds down to even (2)" (1673995638, tie 0w8334132)
+      val () = checkInt "tie rounds up to even" (1949678678, tie 0w1103560)
+
       val () = section "RateLimiter (token bucket)"
 
       (* Capacity 10, refill 1.0/tick. *)
@@ -214,6 +223,13 @@ struct
       val () = checkInt "an earlier tick does not refill twice" (0, eg)
       val (_, eg') = Circuit.RateLimiter.step (e3, 12, 10)
       val () = checkInt "later ticks refill as usual" (2, eg')
+      (* A clock may start below 0. *)
+      val (m1, _) = Circuit.RateLimiter.step (b0, ~100, 10)
+      val (m2, mg) = Circuit.RateLimiter.step (m1, ~96, 10)
+      val () = checkInt "a negative clock refills" (4, mg)
+      val (m3, _) = Circuit.RateLimiter.step (m2, ~99, 0)
+      val (_, mg') = Circuit.RateLimiter.step (m3, ~95, 10)
+      val () = checkInt "a negative clock does not refill twice" (1, mg')
       val (n1, _) = Circuit.RateLimiter.step (b0, 0, 10)
       val (n2, ng) = Circuit.RateLimiter.step (n1, 0, ~5)
       val () = checkInt "negative request grants 0" (0, ng)

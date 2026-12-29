@@ -124,6 +124,17 @@ struct
     fun exhausted (p : policy, attempt : int) : bool =
       attempt >= #maxAttempts p
 
+    (* Nearest int, ties to even, as the Basis defines Real.round. Not
+       Real.round itself: Poly/ML 5.9.2 on arm64 rounds ties away from zero. *)
+    fun roundEven (x : real) : int =
+      let
+        val n = Real.floor x
+        val frac = x - Real.fromInt n
+      in
+        if frac < 0.5 orelse (Real.== (frac, 0.5) andalso n mod 2 = 0)
+        then n else n + 1
+      end
+
     fun nextDelay (p : policy, attempt : int, seedw : Word64.word)
         : int * Word64.word =
       if attempt <= 0 orelse attempt > #maxAttempts p then (0, seedw)
@@ -139,7 +150,7 @@ struct
           val (u, s') = R.real01 seed
           val lo = capped * (1.0 - #jitterFactor p)
           val delayed = lo + (capped - lo) * u
-          val ms = Real.round delayed
+          val ms = roundEven delayed
           (* Recover the next Word64 seed state from s'. The caller passes
              a Word64 seed and expects a Word64 back; R.state is opaque,
              so we expose the underlying word via R.next (discard output). *)
@@ -166,19 +177,21 @@ struct
     type bucket =
       { cfg      : bucketCfg
       , tokens   : real
-      , lastTick : int
+      , lastTick : int option   (* NONE until the first step *)
       }
 
     fun initBucket (cfg : bucketCfg) : bucket =
-      { cfg = cfg, tokens = Real.fromInt (#capacity cfg), lastTick = 0 }
+      { cfg = cfg, tokens = Real.fromInt (#capacity cfg), lastTick = NONE }
 
     fun available (b : bucket) : real = #tokens b
 
     fun step (b : bucket, tick : int, requested : int) : bucket * int =
       let
         (* The clock never runs backwards: an earlier tick refills nothing,
-           and must not let a later call refill the same ticks again. *)
-        val last = #lastTick b
+           and must not let a later call refill the same ticks again. The
+           first call may be at any tick, also a negative one; the bucket is
+           full then, so there is nothing to refill. *)
+        val last = Option.getOpt (#lastTick b, tick)
         val dt = if tick > last then tick - last else 0
         val refilled = Real.min
                          ( Real.fromInt (#capacity (#cfg b))
@@ -195,7 +208,7 @@ struct
           if granted = 0 then refilled
           else Real.max (0.0, refilled - Real.fromInt granted)
       in
-        ( { cfg = #cfg b, tokens = remaining, lastTick = Int.max (tick, last) }
+        ( { cfg = #cfg b, tokens = remaining, lastTick = SOME (Int.max (tick, last)) }
         , granted )
       end
 
