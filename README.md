@@ -26,12 +26,14 @@ backoff sequence byte-for-byte.
 - **Retry** -- exponential backoff (`baseDelayMs * 2^(attempt-1)`, capped
   at `maxDelayMs`) with uniform SplitMix64 jitter in
   `[delay * (1 - jitterFactor), delay]`. `nextDelay : policy * attempt *
-  seed -> delay * seed` is pure and seeded.
+  seed -> delay * seed` is pure and seeded. `next` is the same but returns
+  `NONE` once `maxAttempts` is reached.
 - **RateLimiter** -- token bucket (`step` refills per elapsed tick, grants
-  `min(requested, available)`) and sliding-window counter (evicts entries
+  `min(requested, available)` in whole tokens) and sliding-window counter (evicts entries
   older than `windowTicks`, grants up to `maxRequests` per window).
 - **Bulkhead** -- fixed-size concurrency slot pool. `acquire` returns
-  `SOME (state, token)` or `NONE`; `release` restores the slot.
+  `SOME (state, token)` or `NONE`; `release` restores the slot, and
+  ignores a token that is not held.
 
 ## Status
 

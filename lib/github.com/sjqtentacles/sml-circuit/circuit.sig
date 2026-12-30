@@ -74,8 +74,11 @@ sig
 
     (* `nextDelay (policy, attempt, seed)` returns the delay (ms) before
        retrying after the given attempt (1-based) along with the updated
-       PRNG seed. Attempt 0 is the initial call (delay = 0). Attempts
-       beyond `maxAttempts` return 0 (caller should stop).
+       PRNG seed. Attempts below 1 or beyond `maxAttempts` return 0.
+
+       A delay of 0 is not a stop signal: jitter can produce it, and the
+       last allowed attempt still gets a delay. Stop when `exhausted`
+       says so, or use `next`.
 
        The base delay is `baseDelayMs * 2^(attempt-1)` (full exponential),
        capped at `maxDelayMs`; uniform jitter in
@@ -83,8 +86,14 @@ sig
        sml-prng SplitMix64. *)
     val nextDelay : policy * int * Word64.word -> int * Word64.word
 
-    (* True iff `attempt` is the last allowed attempt. *)
+    (* True iff `attempt` is the last allowed attempt, or past it. *)
     val exhausted : policy * int -> bool
+
+    (* `next (policy, attempt, seed)` is `NONE` if `exhausted (policy,
+       attempt)`, so no retry may follow, and otherwise `SOME (nextDelay
+       (policy, attempt, seed))`. A loop that stops at `NONE` makes exactly
+       `maxAttempts` calls. *)
+    val next : policy * int * Word64.word -> (int * Word64.word) option
   end
 
   (* ============ RateLimiter ============ *)
@@ -101,7 +110,9 @@ sig
     val initBucket : bucketCfg -> bucket
     (* `step (b, tick, requested)` refills the bucket for elapsed ticks
        since the last call, then grants `min(requested, available)`
-       tokens. Returns (newBucket, granted). *)
+       tokens, rounded down to whole tokens; a fraction stays in the
+       bucket. A tick earlier than one already seen refills nothing, and
+       `requested <= 0` grants 0. Returns (newBucket, granted). *)
     val step : bucket * int * int -> bucket * int
     val available : bucket -> real
 
@@ -112,8 +123,8 @@ sig
     val initWindow : windowCfg -> window
     (* `step (w, tick, requested)` records `requested` at `tick` (after
        evicting entries older than `tick - windowTicks`), and grants
-       `min(requested, maxRequests - countInWindow)`. Returns (newWindow,
-       granted). *)
+       `min(requested, maxRequests - countInWindow)`, never less than 0.
+       Returns (newWindow, granted). *)
     val stepWindow : window * int * int -> window * int
     val countInWindow : window -> int
   end
@@ -131,8 +142,8 @@ sig
 
     (* `acquire s` returns SOME (s', token)` if a slot is free, else NONE. *)
     val acquire : state -> (state * token) option
-    (* `release (s, token)` frees the slot. Token must have been acquired
-       and not already released. *)
+    (* `release (s, token)` frees the slot. A token that is not held (never
+       acquired, or already released) leaves the state unchanged. *)
     val release : state * token -> state
   end
 end

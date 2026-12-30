@@ -128,6 +128,35 @@ struct
       val (dB, _) = Circuit.Retry.nextDelay (rpj, 1, 0w7)
       val () = checkInt "same seed -> same delay" (dA, dB)
 
+      (* next: NONE exactly when exhausted, so a loop makes maxAttempts calls. *)
+      val () = checkBool "next after attempt 1 = nextDelay" (true,
+        Circuit.Retry.next (rp, 1, 0w1) = SOME (Circuit.Retry.nextDelay (rp, 1, 0w1)))
+      val () = checkBool "next after attempt 2 = nextDelay" (true,
+        Circuit.Retry.next (rp, 2, 0w1) = SOME (Circuit.Retry.nextDelay (rp, 2, 0w1)))
+      val () = checkBool "next after the last attempt = NONE" (true,
+        Circuit.Retry.next (rp, 3, 0w1) = NONE)
+      val () = checkBool "next past the last attempt = NONE" (true,
+        Circuit.Retry.next (rp, 4, 0w1) = NONE)
+      fun calls (attempt, seed) =
+        case Circuit.Retry.next (rpj, attempt, seed) of
+            NONE => attempt
+          | SOME (_, seed') => calls (attempt + 1, seed')
+      val () = checkInt "a loop on next makes maxAttempts calls" (3, calls (1, 0w5))
+      (* Full jitter can give a delay of 0 for a retry that is allowed. *)
+      val () = checkBool "a zero delay is still SOME" (true,
+        case Circuit.Retry.next (rpj, 1, 0w196) of
+            SOME (0, _) => true
+          | _ => false)
+
+      (* Seeds whose jittered delay is exactly halfway between two ints
+         (539702660.5, 1673995638.5, 1949678677.5): ties go to even. *)
+      val big = { maxAttempts = 1, baseDelayMs = 2147483647
+                , maxDelayMs = 2147483647, jitterFactor = 1.0 }
+      fun tie seed = #1 (Circuit.Retry.nextDelay (big, 1, seed))
+      val () = checkInt "tie rounds down to even" (539702660, tie 0w5636362)
+      val () = checkInt "tie rounds down to even (2)" (1673995638, tie 0w8334132)
+      val () = checkInt "tie rounds up to even" (1949678678, tie 0w1103560)
+
       val () = section "RateLimiter (token bucket)"
 
       (* Capacity 10, refill 1.0/tick. *)
@@ -159,6 +188,56 @@ struct
       val () = checkInt "granted 10 after big jump" (10, g4)
       val () = checkBool "0 tokens left" (true,
         Real.== (Circuit.RateLimiter.available b4, 0.0))
+
+      val () = section "RateLimiter (fractional refill)"
+
+      (* Empty a bucket at tick 0, then ask for one permit on each tick. *)
+      fun total (rate, ticks) =
+        let
+          fun loop (b, t, acc) =
+            if t > ticks then acc
+            else
+              let val (b', g) = Circuit.RateLimiter.step (b, t, 1)
+              in loop (b', t + 1, acc + g) end
+          val b = Circuit.RateLimiter.initBucket
+                    { capacity = 10, refillPerTick = rate }
+        in loop (#1 (Circuit.RateLimiter.step (b, 0, 10)), 1, 0) end
+      val () = checkInt "rate 0.5 for 100 ticks" (50, total (0.5, 100))
+      val () = checkInt "rate 0.6 for 100 ticks" (60, total (0.6, 100))
+      val () = checkInt "rate 0.1 for 9 ticks" (0, total (0.1, 9))
+      val () = checkInt "rate 0.1 for 10 ticks" (1, total (0.1, 10))
+      val () = checkInt "rate 0.1 for 1000 ticks" (100, total (0.1, 1000))
+      val f0 = Circuit.RateLimiter.initBucket
+                 { capacity = 10, refillPerTick = 0.9 }
+      val (f1, _) = Circuit.RateLimiter.step (f0, 0, 10)
+      val (f2, fg) = Circuit.RateLimiter.step (f1, 3, 5)
+      val () = checkInt "2.7 tokens grant 2" (2, fg)
+      val () = checkRealTol 1E~9 "0.7 tokens stay"
+        (0.7, Circuit.RateLimiter.available f2)
+
+      val () = section "RateLimiter (clock and request edge cases)"
+
+      val (e1, _) = Circuit.RateLimiter.step (b0, 10, 10)
+      val (e2, _) = Circuit.RateLimiter.step (e1, 5, 0)
+      val (e3, eg) = Circuit.RateLimiter.step (e2, 10, 10)
+      val () = checkInt "an earlier tick does not refill twice" (0, eg)
+      val (_, eg') = Circuit.RateLimiter.step (e3, 12, 10)
+      val () = checkInt "later ticks refill as usual" (2, eg')
+      (* A clock may start below 0. *)
+      val (m1, _) = Circuit.RateLimiter.step (b0, ~100, 10)
+      val (m2, mg) = Circuit.RateLimiter.step (m1, ~96, 10)
+      val () = checkInt "a negative clock refills" (4, mg)
+      val (m3, _) = Circuit.RateLimiter.step (m2, ~99, 0)
+      val (_, mg') = Circuit.RateLimiter.step (m3, ~95, 10)
+      val () = checkInt "a negative clock does not refill twice" (1, mg')
+      val (n1, _) = Circuit.RateLimiter.step (b0, 0, 10)
+      val (n2, ng) = Circuit.RateLimiter.step (n1, 0, ~5)
+      val () = checkInt "negative request grants 0" (0, ng)
+      val () = checkRealTol 1E~9 "negative request adds no tokens"
+        (0.0, Circuit.RateLimiter.available n2)
+      val (_, nwg) = Circuit.RateLimiter.stepWindow
+        (Circuit.RateLimiter.initWindow { windowTicks = 5, maxRequests = 10 }, 0, ~5)
+      val () = checkInt "negative window request grants 0" (0, nwg)
 
       val () = section "RateLimiter (sliding window)"
 
@@ -222,7 +301,25 @@ struct
             SOME st => st
           | NONE => (bk3, 0)
       val () = checkInt "after re-acquire active = 2" (2, Circuit.Bulkhead.active bk4)
-      val _ = t2  (* silence unused warning *)
+
+      (* Releasing a token twice must not free a slot someone else holds. *)
+      val twice = Circuit.Bulkhead.release (Circuit.Bulkhead.release (bk2, t1), t1)
+      val () = checkInt "double release frees one slot" (1, Circuit.Bulkhead.active twice)
+      val () = checkBool "one slot can be acquired, not two" (true,
+        case Circuit.Bulkhead.acquire twice of
+            NONE => false
+          | SOME (s, t) => t <> t2 andalso not (Option.isSome (Circuit.Bulkhead.acquire s)))
+      fun slots s =
+        case Circuit.Bulkhead.acquire s of
+            NONE => 0
+          | SOME (s', _) => 1 + slots s'
+      val one = Circuit.Bulkhead.init 1
+      val () = checkInt "releasing a forged token adds no slot"
+        (1, slots (Circuit.Bulkhead.release (one, 7)))
+      val () = checkInt "releasing a negative token adds no slot"
+        (1, slots (Circuit.Bulkhead.release (one, ~1)))
+      val () = checkInt "releasing a free slot adds no slot"
+        (1, slots (Circuit.Bulkhead.release (one, 0)))
     in
       ()
     end

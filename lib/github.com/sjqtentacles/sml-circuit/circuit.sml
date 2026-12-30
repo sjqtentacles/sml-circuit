@@ -124,6 +124,17 @@ struct
     fun exhausted (p : policy, attempt : int) : bool =
       attempt >= #maxAttempts p
 
+    (* Nearest int, ties to even, as the Basis defines Real.round. Not
+       Real.round itself: Poly/ML 5.9.2 on arm64 rounds ties away from zero. *)
+    fun roundEven (x : real) : int =
+      let
+        val n = Real.floor x
+        val frac = x - Real.fromInt n
+      in
+        if frac < 0.5 orelse (Real.== (frac, 0.5) andalso n mod 2 = 0)
+        then n else n + 1
+      end
+
     fun nextDelay (p : policy, attempt : int, seedw : Word64.word)
         : int * Word64.word =
       if attempt <= 0 orelse attempt > #maxAttempts p then (0, seedw)
@@ -139,7 +150,7 @@ struct
           val (u, s') = R.real01 seed
           val lo = capped * (1.0 - #jitterFactor p)
           val delayed = lo + (capped - lo) * u
-          val ms = Real.round delayed
+          val ms = roundEven delayed
           (* Recover the next Word64 seed state from s'. The caller passes
              a Word64 seed and expects a Word64 back; R.state is opaque,
              so we expose the underlying word via R.next (discard output). *)
@@ -151,6 +162,11 @@ struct
         in
           (ms, w)
         end
+
+    fun next (p : policy, attempt : int, seedw : Word64.word)
+        : (int * Word64.word) option =
+      if exhausted (p, attempt) then NONE
+      else SOME (nextDelay (p, attempt, seedw))
   end
 
   (* ============ RateLimiter ============ *)
@@ -161,27 +177,39 @@ struct
     type bucket =
       { cfg      : bucketCfg
       , tokens   : real
-      , lastTick : int
+      , lastTick : int option   (* NONE until the first step *)
       }
 
     fun initBucket (cfg : bucketCfg) : bucket =
-      { cfg = cfg, tokens = Real.fromInt (#capacity cfg), lastTick = 0 }
+      { cfg = cfg, tokens = Real.fromInt (#capacity cfg), lastTick = NONE }
 
     fun available (b : bucket) : real = #tokens b
 
     fun step (b : bucket, tick : int, requested : int) : bucket * int =
       let
-        val dt = Int.max (0, tick - #lastTick b)
+        (* The clock never runs backwards: an earlier tick refills nothing,
+           and must not let a later call refill the same ticks again. The
+           first call may be at any tick, also a negative one; the bucket is
+           full then, so there is nothing to refill. *)
+        val last = Option.getOpt (#lastTick b, tick)
+        val dt = if tick > last then tick - last else 0
         val refilled = Real.min
                          ( Real.fromInt (#capacity (#cfg b))
                          , #tokens b +
                              Real.fromInt dt * #refillPerTick (#cfg b) )
-        val req = Real.fromInt requested
-        val granted = if req <= refilled then req else refilled
-        val remaining = refilled - granted
+        (* Only whole tokens are granted; the fraction stays in the bucket.
+           The tolerance absorbs rounding, so ten refills of 0.1 make one. *)
+        val whole = refilled + 1.0E~9
+        val granted =
+          if requested <= 0 orelse whole < 1.0 then 0
+          else if Real.fromInt requested <= whole then requested
+          else Real.floor whole
+        val remaining =
+          if granted = 0 then refilled
+          else Real.max (0.0, refilled - Real.fromInt granted)
       in
-        ( { cfg = #cfg b, tokens = remaining, lastTick = tick }
-        , Real.round granted )
+        ( { cfg = #cfg b, tokens = remaining, lastTick = SOME (Int.max (tick, last)) }
+        , granted )
       end
 
     type windowCfg = { windowTicks : int, maxRequests : int }
@@ -202,7 +230,7 @@ struct
         val kept = List.filter (fn (t, _) => t > cutoff) (#events w)
         val inWin = List.foldl (fn ((_, c), acc) => acc + c) 0 kept
         val room = Int.max (0, #maxRequests (#cfg w) - inWin)
-        val granted = Int.min (requested, room)
+        val granted = Int.max (0, Int.min (requested, room))
         val newEvents =
           if granted > 0 then (tick, granted) :: kept else kept
       in
@@ -239,9 +267,16 @@ struct
                    , freeList = rest }
                  , t )
 
+    (* a slot is held iff it exists and is not in the free list *)
+    fun held (s : state, t : token) =
+      t >= 0 andalso t < #maxSlots s
+      andalso not (List.exists (fn f => f = t) (#freeList s))
+
     fun release (s : state, t : token) : state =
-      { maxSlots = #maxSlots s
-      , inUse = Int.max (0, #inUse s - 1)
-      , freeList = t :: #freeList s }
+      if not (held (s, t)) then s
+      else
+        { maxSlots = #maxSlots s
+        , inUse = #inUse s - 1
+        , freeList = t :: #freeList s }
   end
 end
